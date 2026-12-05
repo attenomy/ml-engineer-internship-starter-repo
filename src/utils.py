@@ -1,184 +1,173 @@
-"""
-Attenomy ML Engineering : Core Data Utilities
-Provides defensive ingestion, dataset health summaries, outlier detection,
-and strict leak-free train/val/test splitting.
-"""
+"""Core data utilities: load files safely, check data health, find outliers, split data."""
 
-from typing import Tuple, Optional, Dict, Any
 import os
+
 import pandas as pd
-import numpy as np
+from sklearn.model_selection import train_test_split
 
 
-def load_data(path: str) -> pd.DataFrame:
-    """
-    Ingests CSV or Parquet tabular datasets defensively.
-    
+def load_data(path: str, required_columns: list[str] | None = None) -> pd.DataFrame:
+    """Load a CSV, JSON or Parquet file and tidy the basics.
+
+    Strips spaces from column names and text values, and turns text columns that
+    contain only numbers into number columns. No rows are dropped.
+
     Args:
-        path: Path to CSV or Parquet file.
-        
+        path: Path to a .csv, .json or .parquet file.
+        required_columns: Column names that must exist in the file.
+
     Returns:
-        pd.DataFrame containing ingested dataset.
-        
+        The loaded DataFrame.
+
     Raises:
-        FileNotFoundError: If the specified file does not exist.
-        ValueError: If file extension is unsupported or file is empty.
+        FileNotFoundError: If the file does not exist.
+        ValueError: If the file is empty, has an unsupported type, cannot be read,
+            has no rows, or is missing a required column.
+
+    Examples:
+        >>> import tempfile
+        >>> path = tempfile.mkdtemp() + "/demo.csv"
+        >>> pd.DataFrame({" a ": [1, 2]}).to_csv(path, index=False)
+        >>> load_data(path)["a"].tolist()
+        [1, 2]
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"Dataset path not found: {path}")
-    
     if os.path.getsize(path) == 0:
         raise ValueError(f"Dataset file is empty (0 bytes): {path}")
-        
+
     ext = os.path.splitext(path)[1].lower()
-    if ext == ".csv":
-        df = pd.read_csv(path)
-    elif ext in [".parquet", ".pq"]:
-        df = pd.read_parquet(path)
-    else:
-        raise ValueError(f"Unsupported file format '{ext}'. Expected .csv or .parquet")
-        
+    if ext not in (".csv", ".json", ".parquet"):
+        raise ValueError(f"Unsupported file type '{ext}'. Use .csv, .json or .parquet")
+
+    try:
+        if ext == ".csv":
+            df = pd.read_csv(path)
+        elif ext == ".json":
+            df = pd.read_json(path)
+        else:
+            df = pd.read_parquet(path)
+    except Exception as error:  # the readers raise many error types, so give one clear message
+        raise ValueError(f"Could not read {path}: {error}") from error
+
     if df.empty:
         raise ValueError(f"Dataset in {path} contains no rows.")
-        
+
+    df.columns = [str(name).strip() for name in df.columns]
+    for name in required_columns or []:
+        if name not in df.columns:
+            raise ValueError(f"Missing required column '{name}' in {path}")
+
+    for col in df.select_dtypes(include=["object", "string"]).columns:
+        text = df[col].str.strip()
+        numbers = pd.to_numeric(text, errors="coerce")
+        # Only convert when every non-empty value is a number, so no value is lost.
+        if numbers.notna().sum() == text.notna().sum():
+            df[col] = numbers
+        else:
+            df[col] = text
     return df
 
 
-def summarize_dataframe_health(df: pd.DataFrame) -> Dict[str, Any]:
-    """
-    Computes diagnostic health metrics for a given DataFrame.
-    
+def summarize_dataframe_health(df: pd.DataFrame) -> dict:
+    """Return the shape, dtypes, null percent per column, duplicates and memory of a DataFrame.
+
     Args:
-        df: Input pandas DataFrame.
-        
+        df: The DataFrame to check.
+
     Returns:
-        Dictionary containing shape, memory footprint, null counts,
-        duplicate counts, and column data types.
+        A dict with the keys shape, dtypes, null_percent, duplicate_rows, memory_mb.
+
+    Examples:
+        >>> df = pd.DataFrame({"a": [1, 1, None], "b": ["x", "x", "y"]})
+        >>> health = summarize_dataframe_health(df)
+        >>> health["shape"], health["duplicate_rows"], health["null_percent"]["a"]
+        ((3, 2), 1, 33.33)
     """
-    if not isinstance(df, pd.DataFrame):
-        raise TypeError("Input must be a pandas DataFrame.")
-        
-    total_cells = df.shape[0] * df.shape[1]
-    null_counts = df.isnull().sum().to_dict()
-    total_nulls = int(sum(null_counts.values()))
-    null_pct = (total_nulls / total_cells * 100.0) if total_cells > 0 else 0.0
-    
-    dup_rows = int(df.duplicated().sum())
-    mem_bytes = int(df.memory_usage(deep=True).sum())
-    
+    null_percent = df.isnull().mean() * 100
+    memory_bytes = df.memory_usage(deep=True).sum()
     return {
-        "row_count": int(df.shape[0]),
-        "column_count": int(df.shape[1]),
-        "memory_mb": round(mem_bytes / (1024 * 1024), 2),
-        "total_nulls": total_nulls,
-        "null_percentage": round(null_pct, 2),
-        "duplicate_rows": dup_rows,
-        "null_counts_per_column": null_counts,
-        "column_dtypes": {col: str(dtype) for col, dtype in df.dtypes.items()}
+        "shape": df.shape,
+        "dtypes": df.dtypes.astype(str).to_dict(),
+        "null_percent": null_percent.round(2).to_dict(),
+        "duplicate_rows": int(df.duplicated().sum()),
+        "memory_mb": round(float(memory_bytes) / (1024 * 1024), 4),
     }
 
 
 def detect_outliers_iqr(df: pd.DataFrame, column: str, multiplier: float = 1.5) -> pd.Series:
-    """
-    Identifies outliers using the Interquartile Range (IQR) method.
-    
+    """Mark values far outside the middle 50% of a column as outliers.
+
+    A value is an outlier if it is below Q1 - multiplier * IQR or above
+    Q3 + multiplier * IQR. Missing values are never marked.
+
     Args:
-        df: Input DataFrame.
-        column: Numerical column name to audit.
-        multiplier: IQR multiplier (default 1.5).
-        
+        df: The DataFrame.
+        column: Name of a numeric column.
+        multiplier: How many IQRs away counts as an outlier (1.5 is the usual rule).
+
     Returns:
-        Boolean pd.Series indicating whether each row is an outlier.
+        A True/False Series, True where the row is an outlier.
+
+    Examples:
+        >>> df = pd.DataFrame({"x": [1, 2, 3, 4, 100]})
+        >>> detect_outliers_iqr(df, "x").tolist()
+        [False, False, False, False, True]
     """
-    if column not in df.columns:
-        raise KeyError(f"Column '{column}' does not exist in DataFrame.")
-        
-    series = df[column].dropna()
-    q1 = series.quantile(0.25)
-    q3 = series.quantile(0.75)
+    q1 = df[column].quantile(0.25)
+    q3 = df[column].quantile(0.75)
     iqr = q3 - q1
-    lower_bound = q1 - (multiplier * iqr)
-    upper_bound = q3 + (multiplier * iqr)
-    
-    return (df[column] < lower_bound) | (df[column] > upper_bound)
+    low = q1 - multiplier * iqr
+    high = q3 + multiplier * iqr
+    return (df[column] < low) | (df[column] > high)
 
 
 def train_val_test_split(
     df: pd.DataFrame,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
-    test_ratio: float = 0.15,
-    stratify_col: Optional[str] = None,
-    seed: int = 42
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """
-    Partitions DataFrame into clean, leak-free train, validation, and test subsets.
-    
-    Guarantees:
-        1. Non-overlapping disjoint indices across all three splits.
-        2. Proportional preservation of class labels when stratify_col is specified.
-        3. Deterministic repeatability through fixed pseudo-random seed.
-        
+    ratios: tuple[float, float, float] = (0.70, 0.15, 0.15),
+    seed: int = 42,
+    stratify_col: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Split a DataFrame into train, validation and test parts that never overlap.
+
+    Do the split first, and fit imputers, scalers and encoders on train_df only.
+    Rows keep their original index.
+
     Args:
-        df: Input DataFrame.
-        train_ratio: Proportion allocated to training split.
-        val_ratio: Proportion allocated to validation split.
-        test_ratio: Proportion allocated to test split.
-        stratify_col: Column name to use for stratified sampling (optional).
-        seed: Random seed for deterministic reproducibility.
-        
+        df: The DataFrame to split.
+        ratios: Shares for (train, val, test). They must be positive and add up to 1.
+        seed: Random seed. The same seed always gives the same split.
+        stratify_col: If given, each part keeps the same share of each value of this column.
+
     Returns:
-        Tuple of (train_df, val_df, test_df).
+        The three DataFrames (train_df, val_df, test_df).
+
+    Raises:
+        ValueError: If the ratios are not three positive numbers adding up to 1.
+
+    Examples:
+        >>> df = pd.DataFrame({"x": range(100), "y": [0, 1] * 50})
+        >>> train_df, val_df, test_df = train_val_test_split(df, stratify_col="y")
+        >>> len(train_df), len(val_df), len(test_df)
+        (70, 15, 15)
     """
-    total = train_ratio + val_ratio + test_ratio
-    if not (0.999 <= total <= 1.001):
-        raise ValueError(f"Split ratios must sum to 1.0. Received sum: {total}")
-        
-    rng = np.random.default_rng(seed)
-    n = len(df)
-    
+    if len(ratios) != 3 or min(ratios) <= 0 or abs(sum(ratios) - 1) > 0.001:
+        raise ValueError(f"ratios must be three positive numbers adding up to 1, got {ratios}")
+    train_ratio, val_ratio, test_ratio = ratios
+
+    labels = None
     if stratify_col is not None:
-        if stratify_col not in df.columns:
-            raise KeyError(f"Stratify column '{stratify_col}' not found.")
-            
-        train_indices = []
-        val_indices = []
-        test_indices = []
-        
-        # Group by label to preserve class distribution
-        for _, group in df.groupby(stratify_col):
-            group_idx = group.index.to_numpy()
-            rng.shuffle(group_idx)
-            
-            g_n = len(group_idx)
-            n_train = int(round(g_n * train_ratio))
-            n_val = int(round(g_n * val_ratio))
-            
-            train_indices.extend(group_idx[:n_train])
-            val_indices.extend(group_idx[n_train:n_train + n_val])
-            test_indices.extend(group_idx[n_train + n_val:])
-            
-        train_df = df.loc[train_indices].copy()
-        val_df = df.loc[val_indices].copy()
-        test_df = df.loc[test_indices].copy()
-    else:
-        indices = np.arange(n)
-        rng.shuffle(indices)
-        
-        n_train = int(round(n * train_ratio))
-        n_val = int(round(n * val_ratio))
-        
-        train_df = df.iloc[indices[:n_train]].copy()
-        val_df = df.iloc[indices[n_train:n_train + n_val]].copy()
-        test_df = df.iloc[indices[n_train + n_val:]].copy()
-        
-    # Verify index disjointness to ensure zero leakage
-    train_set = set(train_df.index)
-    val_set = set(val_df.index)
-    test_set = set(test_df.index)
-    
-    assert train_set.isdisjoint(val_set), "Data leakage detected: train and val share indices!"
-    assert train_set.isdisjoint(test_set), "Data leakage detected: train and test share indices!"
-    assert val_set.isdisjoint(test_set), "Data leakage detected: val and test share indices!"
-    
+        labels = df[stratify_col]
+    train_df, rest_df = train_test_split(
+        df, train_size=train_ratio, random_state=seed, stratify=labels
+    )
+
+    # val_ratio is a share of the whole data, so rescale it to a share of what is left.
+    val_share = val_ratio / (val_ratio + test_ratio)
+    rest_labels = None
+    if stratify_col is not None:
+        rest_labels = rest_df[stratify_col]
+    val_df, test_df = train_test_split(
+        rest_df, train_size=val_share, random_state=seed, stratify=rest_labels
+    )
     return train_df, val_df, test_df
