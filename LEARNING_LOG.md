@@ -19,7 +19,7 @@ AI tools were used in some places. I read and ran every step myself, and this lo
 **What was hard.**
 - When I started, the starter repo had 1 failing test ("array is read-only" in the old split) and 61 ruff errors. Checking out `main` shows both. I replaced the hand-made split with scikit-learn's `train_test_split`.
 - `requirements.txt` pins `numpy<2`, but `pyarrow` had no cap. The newest pyarrow (26) would not import with numpy 1.26.4, so Parquet failed. My first fix capped pyarrow below 22, which was a guess. Later I tested 22 to 25 (they import and write a Parquet file with numpy 1.26.4) and moved the cap to below 26. I only tested import and a small write.
-- My first version had too many helper layers. I rewrote it in four small commits so I can explain every line.
+- My first version had too many helper layers. I rewrote it in six small commits so I can explain every line.
 
 **What I would do differently.** Run pytest and ruff on the untouched starter first and write the results down. Read the version pins before installing.
 
@@ -36,8 +36,8 @@ AI tools were used in some places. I read and ran every step myself, and this lo
 **What was hard.**
 - The raw file had no duplicates, no bad ids and no bad timestamps, so I tested those rules on small made-up tables.
 - Filling 1,032 gaps with one median made a spike at 130.1 s in the session duration histogram (figure 1).
-- Fixing ruff in the starter notebooks re-indented their JSON, so those diffs are noisy (see 00e56c5).
-- My first cleaning code had a dataclass and an extra `_was_imputed` flag. I removed both to keep it simple (4e6ec49).
+- Fixing ruff in the starter notebooks re-indented their JSON, so those diffs are noisy (see c40b576 and 97fa144).
+- My first cleaning code had a dataclass and an extra `_was_imputed` flag. I removed both to keep it simple (fda4885).
 
 **What I would do differently.** Think about artificial spikes before choosing one constant to fill gaps.
 
@@ -53,7 +53,7 @@ AI tools were used in some places. I read and ran every step myself, and this lo
 - With 5 tests, the Bonferroni threshold is 0.05 / 5 = 0.01.
 
 **What was hard.**
-- My first `02_eda` notebook commit failed ruff: importing `display` shadowed a Python builtin. I fixed it in 319aa29 by ending the cells with a plain `Image(...)`.
+- My first `02_eda` notebook commit failed ruff: importing `display` shadowed a Python builtin. I fixed it in 8a9eb5b by ending the cells with a plain `Image(...)`.
 - H1 to H3 came from looking at figures of the same train rows, so the p-values are only a first check.
 
 **What I would do differently.** Write the hypotheses before making the figures, and confirm them on the validation split.
@@ -75,4 +75,3 @@ AI tools were used in some places. I read and ran every step myself, and this lo
 3. **Capping:** is it fine to cap with train-only 1.5 x IQR limits (2,076 payload values were capped), or should I use something else, such as wider limits or a log transform?
 4. **Repeated accounts:** 1,501 accounts appear across 25,000 rows. Should one account stay in a single split, so the model cannot learn accounts by heart?
 5. **Imbalance (25 to 1):** are PR-AUC and recall at a fixed precision the right metrics, and which precision should I aim for?
-
